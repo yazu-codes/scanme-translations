@@ -2,7 +2,9 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"html"
 	"io/ioutil"
 	"log"
 	"os"
@@ -14,10 +16,23 @@ import (
 	"golang.org/x/text/language"
 
 	"cloud.google.com/go/translate"
+	translatev3 "cloud.google.com/go/translate/apiv3"
+	"cloud.google.com/go/translate/apiv3/translatepb"
+)
+
+// menuSourceLang is the language all menus are written in.
+var menuSourceLang = language.Bulgarian
+
+// Google's Translation LLM: better quality than the default NMT model.
+const (
+	llmLocation = "us-central1"
+	llmModelID  = "general/translation-llm"
 )
 
 type TranslationService struct {
-	translateClient *translate.Client
+	translateClient *translate.Client              // v2 client, NMT model (fallback)
+	llmClient       *translatev3.TranslationClient // v3 client, Translation LLM (nil if unavailable)
+	projectID       string
 	ctx             context.Context
 }
 
@@ -104,6 +119,62 @@ func rebuildJSON(template string, translated []string) string {
 
 const delimiter = "<SPLIT/>"
 
+// translateTexts translates texts from Bulgarian, keeping order and length.
+// It uses the Translation LLM and falls back to NMT if the LLM call fails.
+func (s *TranslationService) translateTexts(texts []string, targetLang language.Tag) ([]translate.Translation, error) {
+	if s.llmClient != nil {
+		results, err := s.translateWithLLM(texts, targetLang)
+		if err == nil {
+			return results, nil
+		}
+		log.Printf("⚠️ Translation LLM failed, falling back to NMT: %v", err)
+	}
+
+	return s.translateClient.Translate(s.ctx, texts, targetLang,
+		&translate.Options{Source: menuSourceLang, Format: translate.Text, Model: "nmt"})
+}
+
+// translateWithLLM calls the Translation LLM. Empty strings are not sent, but
+// they keep their position in the result.
+func (s *TranslationService) translateWithLLM(texts []string, targetLang language.Tag) ([]translate.Translation, error) {
+	results := make([]translate.Translation, len(texts))
+
+	var contents []string
+	var positions []int
+	for i, text := range texts {
+		if strings.TrimSpace(text) != "" {
+			contents = append(contents, text)
+			positions = append(positions, i)
+		}
+	}
+	if len(contents) == 0 {
+		return results, nil
+	}
+
+	parent := fmt.Sprintf("projects/%s/locations/%s", s.projectID, llmLocation)
+	resp, err := s.llmClient.TranslateText(s.ctx, &translatepb.TranslateTextRequest{
+		Parent:             parent,
+		Model:              parent + "/models/" + llmModelID,
+		SourceLanguageCode: menuSourceLang.String(),
+		TargetLanguageCode: targetLang.String(),
+		MimeType:           "text/plain",
+		Contents:           contents,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	translations := resp.GetTranslations()
+	if len(translations) != len(contents) {
+		return nil, fmt.Errorf("translation count mismatch: got %d, expected %d", len(translations), len(contents))
+	}
+	for j, t := range translations {
+		results[positions[j]].Text = html.UnescapeString(t.GetTranslatedText())
+	}
+
+	return results, nil
+}
+
 func (s *TranslationService) translateCategoryOrder(categoryOrderJSON string, targetLang language.Tag) (string, CategoryNameMappings, error) {
 	template, extracted := extractJSONStrings(categoryOrderJSON)
 
@@ -111,12 +182,7 @@ func (s *TranslationService) translateCategoryOrder(categoryOrderJSON string, ta
 		return categoryOrderJSON, nil, nil // nothing to translate
 	}
 
-	results, err := s.translateClient.Translate(
-		s.ctx,
-		extracted,
-		targetLang,
-		&translate.Options{Format: translate.Text},
-	)
+	results, err := s.translateTexts(extracted, targetLang)
 	if err != nil {
 		return "", nil, err
 	}
@@ -210,12 +276,41 @@ func initTranslateClient(credentialsJSON string, ctx context.Context) *translate
 	return client
 }
 
+// initLLMClient creates the v3 client for the Translation LLM and reads the
+// project ID from the credentials. Call it after initTranslateClient, which sets
+// GOOGLE_APPLICATION_CREDENTIALS. Returns nil if the LLM can't be used.
+func initLLMClient(credentialsJSON string, ctx context.Context) (*translatev3.TranslationClient, string) {
+	var creds struct {
+		ProjectID string `json:"project_id"`
+	}
+	if err := json.Unmarshal([]byte(credentialsJSON), &creds); err != nil || creds.ProjectID == "" {
+		log.Println("⚠️ No project_id in Google credentials, using NMT only")
+		return nil, ""
+	}
+
+	client, err := translatev3.NewTranslationClient(ctx)
+	if err != nil {
+		log.Printf("⚠️ Failed to create Translation LLM client, using NMT only: %v", err)
+		return nil, ""
+	}
+
+	log.Println("✅ Google Translation LLM client initialized")
+	return client, creds.ProjectID
+}
+
 func NewTranslationService(googleCreds string) *TranslationService {
 	// Google Translate (uses GOOGLE_APPLICATION_CREDENTIALS env var)
 	ctx := context.Background()
 	translateClient := initTranslateClient(googleCreds, ctx)
 
-	return &TranslationService{translateClient: translateClient, ctx: ctx}
+	llmClient, projectID := initLLMClient(googleCreds, ctx)
+
+	return &TranslationService{
+		translateClient: translateClient,
+		llmClient:       llmClient,
+		projectID:       projectID,
+		ctx:             ctx,
+	}
 }
 
 func (s *TranslationService) Translate(menuDto dto.PublicMenu, sourceLanguage, targetLanguage string) (*dto.PublicMenu, error) {
@@ -233,6 +328,11 @@ func (s *TranslationService) Translate(menuDto dto.PublicMenu, sourceLanguage, t
 	parsedLanguageTag, err := language.Parse(targetLanguage)
 	if err != nil {
 		return nil, err
+	}
+
+	// The menu is already in Bulgarian, and Google can reject bg -> bg.
+	if base, _ := parsedLanguageTag.Base(); base.String() == "bg" {
+		return &menuDto, nil
 	}
 
 	translatedCategoryOrder, categoryMapping, err := s.translateCategoryOrder(menuDto.MenuConfiguration.CategoryOrder, parsedLanguageTag)
@@ -293,8 +393,7 @@ func (s *TranslationService) Translate(menuDto dto.PublicMenu, sourceLanguage, t
 			// fmt.Println("MENU STRING REP LENGTH:", len(text))
 			// fmt.Println(text)
 
-			translatedStringRep, err := s.translateClient.Translate(s.ctx, menuStringRep, parsedLanguageTag,
-				&translate.Options{Source: language.Bulgarian, Format: translate.Text, Model: "nmt"})
+			translatedStringRep, err := s.translateTexts(menuStringRep, parsedLanguageTag)
 			if err != nil {
 				return nil, err
 			}
