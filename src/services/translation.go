@@ -293,7 +293,8 @@ func (s *TranslationService) Translate(menuDto dto.PublicMenu, sourceLanguage, t
 			// fmt.Println("MENU STRING REP LENGTH:", len(text))
 			// fmt.Println(text)
 
-			translatedStringRep, err := s.translateClient.Translate(s.ctx, menuStringRep, parsedLanguageTag, &translate.Options{Format: translate.Text})
+			translatedStringRep, err := s.translateClient.Translate(s.ctx, menuStringRep, parsedLanguageTag,
+				&translate.Options{Source: language.Bulgarian, Format: translate.Text, Model: "nmt"})
 			if err != nil {
 				return nil, err
 			}
